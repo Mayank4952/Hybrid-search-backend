@@ -176,6 +176,99 @@ class HybridSearchEngine:
             
         return formatted_results
 
+    def search_hybrid(
+        self,
+        query: str,
+        top_k: int = 10,
+        unique_by_metadata: Optional[str] = "title"
+    ) -> List[Dict[str, Any]]:
+        """
+        True Hybrid Search using PostgreSQL (pgvector HNSW + tsvector Keyword Search).
+        Combines semantic similarity and full-text keyword matching using Reciprocal Rank Fusion (RRF).
+        """
+        # 1. Embed the query to get the target vector
+        query_embedding = self.embeddings.embed_query(query)
+
+        # 2. Extract collection_id from vector store and run SQL
+        with self.vector_store.session_maker() as session:
+            # We must load the collection to find its ID in the DB
+            collection = self.vector_store.get_collection(session)
+            if not collection:
+                return []
+            collection_id = collection.uuid
+
+            # 3. Hybrid Search Query (Reciprocal Rank Fusion in raw SQL)
+            # RRF combines the ranks: score = 1 / (60 + rank)
+            sql = sa.text('''
+            WITH vector_search AS (
+                SELECT id, document, cmetadata,
+                       ROW_NUMBER() OVER (ORDER BY embedding <=> cast(:query_embedding as vector)) AS rank
+                FROM langchain_pg_embedding
+                WHERE collection_id = :collection_id
+                LIMIT :top_k
+            ),
+            text_search AS (
+                SELECT id, document, cmetadata,
+                       ROW_NUMBER() OVER (ORDER BY ts_rank(to_tsvector('english', document), websearch_to_tsquery('english', :query_text)) DESC) AS rank
+                FROM langchain_pg_embedding
+                WHERE collection_id = :collection_id
+                  AND to_tsvector('english', document) @@ websearch_to_tsquery('english', :query_text)
+                LIMIT :top_k
+            )
+            SELECT
+                COALESCE(v.id, t.id) AS id,
+                COALESCE(v.document, t.document) AS document,
+                COALESCE(v.cmetadata, t.cmetadata) AS cmetadata,
+                COALESCE(1.0 / (60 + v.rank), 0.0) + COALESCE(1.0 / (60 + t.rank), 0.0) AS rrf_score
+            FROM vector_search v
+            FULL OUTER JOIN text_search t ON v.id = t.id
+            ORDER BY rrf_score DESC
+            LIMIT :top_k;
+            ''')
+
+            try:
+                results = session.execute(sql, {
+                    "query_embedding": str(query_embedding),
+                    "query_text": query,
+                    "collection_id": collection_id,
+                    "top_k": top_k * 5  # fetch extra for deduplication
+                }).fetchall()
+            except sa.exc.ProgrammingError as e:
+                # Fallback if there's an exact syntax issue
+                print(f"[Engine] Hybrid SQL error: {e}. Falling back to normal vector search.")
+                return self.search(query, top_k)
+
+        # 4. Format the candidates and Deduplicate
+        candidates = []
+        seen = set()
+        
+        for rank, result in enumerate(results, start=1):
+            if unique_by_metadata:
+                val = result.cmetadata.get(unique_by_metadata)
+                if val:
+                    if val in seen:
+                        continue
+                    seen.add(val)
+            
+            # Reciprocal Rank Fusion (RRF) outputs raw math scores (max ~0.0327)
+            # We normalize this to a beautiful 0.0 -> 1.0 (0% to 100%) confidence scale for users
+            raw_score = float(result.rrf_score)
+            max_possible_rrf = (1.0 / 61.0) * 2  # rank 1 in both searches
+            normalized_score = min(raw_score / max_possible_rrf, 1.0)
+                    
+            candidates.append({
+                "content": result.document,
+                "metadata": result.cmetadata,
+                "score": round(normalized_score, 4),
+                "rank": len(candidates) + 1
+            })
+            
+            if len(candidates) == top_k:
+                break
+
+        return candidates
+
+
     # ------------------------------------------------------------------
     @staticmethod
     def _looks_like_markdown(text: str) -> bool:
