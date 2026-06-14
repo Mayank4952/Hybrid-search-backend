@@ -25,6 +25,21 @@ from .chunking import ChunkingManager
 # Optional LLM backends — imported lazily so the package works without them
 # --------------------------------------------------------------------------
 
+def _get_huggingface_llm(model_id: str = "TinyLlama/TinyLlama-1.1B-Chat-v1.0"):
+    from langchain_huggingface import HuggingFacePipeline
+    from transformers import pipeline
+    
+    # We use a lightweight local model default so it can run reasonably on CPU
+    # If they have a GPU, they can configure device=0
+    hf_pipeline = pipeline(
+        "text-generation",
+        model=model_id,
+        max_new_tokens=256,
+        temperature=0.1,
+    )
+    return HuggingFacePipeline(pipeline=hf_pipeline)
+
+
 class HybridSearchEngine:
     """
     Plug-and-play hybrid search engine powered by:
@@ -270,6 +285,104 @@ class HybridSearchEngine:
 
 
     # ------------------------------------------------------------------
+    # RAG answer generation
+    # ------------------------------------------------------------------
+
+    def ask(
+        self,
+        query: str,
+        top_k: int = 5,
+        use_hybrid: bool = True,
+    ) -> Dict[str, Any]:
+        """
+        Full RAG pipeline: retrieve → generate answer.
+
+        Args:
+            query:        The user's natural language question.
+            top_k:        Final passages to pass to the LLM.
+            use_hybrid:   Whether to use Hybrid Search (Vector + Text).
+
+        Returns:
+            {
+                "answer":  str,          # LLM-generated answer
+                "sources": list[dict],   # Passages used (content + metadata)
+                "query":   str,          # Original query
+            }
+        """
+        # 1. Retrieve
+        if use_hybrid:
+            results = self.search_hybrid(query, top_k=top_k)
+        else:
+            results = self.search(query, top_k=top_k)
+
+        if not results:
+            return {"answer": "No relevant content found.", "sources": [], "query": query}
+
+        # 2. Build context for the LLM
+        context_parts = []
+        for i, r in enumerate(results, start=1):
+            title = r["metadata"].get("title", "")
+            url = r["metadata"].get("url", "")
+            header = f"[Source {i}]"
+            if title:
+                header += f" {title}"
+            if url:
+                header += f" ({url})"
+            context_parts.append(f"{header}\n{r['content']}")
+
+        context = "\n\n---\n\n".join(context_parts)
+
+        # 3. Generate answer via LLM
+        llm = self._get_llm()
+        if llm is None:
+            # No LLM configured — return raw context as answer
+            return {
+                "answer": context,
+                "sources": results,
+                "query": query,
+            }
+
+        prompt = self._build_rag_prompt(query, context)
+
+        # Using HuggingFacePipeline which evaluates directly as a runnable
+        response = llm.invoke(prompt)
+        answer = response
+
+        return {
+            "answer": answer,
+            "sources": results,
+            "query": query,
+        }
+
+    # ------------------------------------------------------------------
+    # Internal helpers
+    # ------------------------------------------------------------------
+
+    def _get_llm(self):
+        """Lazy-load the local HuggingFace LLM on first ask()."""
+        if self._llm is not None:
+            return self._llm
+        if not self._llm_model:
+            return None
+            
+        print(f"[Engine] Loading HuggingFace LLM: {self._llm_model}...")
+        self._llm = _get_huggingface_llm(self._llm_model)
+        return self._llm
+
+    @staticmethod
+    def _build_rag_prompt(query: str, context: str) -> str:
+        return f"""You are a helpful assistant. Answer the user's question using ONLY the sources provided below.
+If the sources don't contain enough information to answer, say so honestly.
+Be concise and cite the source number when referencing specific information.
+
+--- SOURCES ---
+{context}
+--- END OF SOURCES ---
+
+Question: {query}
+
+Answer:"""
+
     @staticmethod
     def _looks_like_markdown(text: str) -> bool:
         """Heuristic: treat text as markdown if it has common markdown patterns."""
